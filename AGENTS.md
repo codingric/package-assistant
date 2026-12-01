@@ -1,0 +1,180 @@
+# AGENTS.md
+
+Guidance for coding agents working on **package-assistant**. Keep this file
+current when you change behaviour, defaults, or the cluster setup.
+
+## What this service is
+
+A small Go HTTP service that receives CloudMailIn email webhooks and classifies
+the email with a local LLM (llama.cpp server exposing an OpenAI-compatible
+`/v1/chat/completions` API). It returns:
+
+```json
+{"classification":"delivered|not_delivered|order_received","provider":"Amazon","order_number":"250-1111111-1111111"}
+```
+
+- `delivered` — a completed, past-tense delivery confirmation (forwarded
+  delivery notices count).
+- `order_received` — an order confirmation (`Thanks for your order`,
+  `Ordered: ...`), even if a progress tracker lists "Delivered" as a step.
+- `not_delivered` — everything else: marketing, dispatch/customs notices,
+  out-for-delivery, expected dates, failed attempts, ambiguous mail.
+
+`provider` is the merchant/carrier short name. `order_number` is the merchant
+order id, never a shipment tracking number.
+
+The caller is Home Assistant (`rest_command`); the response drives package
+notifications.
+
+## Commands
+
+Requires Go 1.25+.
+
+```sh
+cd ~/src/package-assistant
+gofmt -w .
+go vet ./...
+go test ./...
+go run .          # serves on :8080, needs a reachable LLM_API_URL
+```
+
+CI builds and pushes `ghcr.io/codingric/package-assistant:main` on every push
+to `main` (`.github/workflows/docker-publish.yml`, multi-arch amd64/arm64).
+The cluster deployment uses that floating `:main` tag with
+`imagePullPolicy: Always`, so a `kubectl rollout restart` picks up new code.
+
+## Layout
+
+| Path                  | Purpose                                                                 |
+| --------------------- | ----------------------------------------------------------------------- |
+| `main.go`             | HTTP server, payload decoding, `/parse`, `/classify`, `/health`.        |
+| `llm.go`              | LLM client, prompt, JSON schema, order-number grounding, HTML cleaning. |
+| `llm_test.go`         | Unit tests with `httptest` fakes; no real inference.                    |
+| `scripts/classify_mail.py` | Python reference client with the same prompt/schema/grounding.     |
+| `fixtures/delivery.json`, `fixtures/ordered.json`, `fixtures/not-delivery.json` | Real CloudMailIn fixtures (see Gotchas). |
+| `Dockerfile`          | Static Go build, Alpine runtime, port 8080.                             |
+
+The Go module path is `package-assistant` (formerly `pacakage-assistant`; fixed
+in `go.mod`). Do not rename it unless you also update `go.mod` and any references.
+
+## HTTP contract
+
+| Path        | Method | Behaviour                                                                 |
+| ----------- | ------ | ------------------------------------------------------------------------- |
+| `/parse`    | POST   | `200` + JSON **only for `delivered`**; `400` for other classes; `502` on LLM failure. This gate is deliberate: non-deliveries must not trigger Home Assistant notifications. |
+| `/classify` | POST   | `200` + JSON for all three classes; `502` on LLM failure.                  |
+| `/health`   | GET    | `200 {"status":"ok"}` when the LLM `/v1/models` responds, `503` otherwise. |
+
+Both webhook endpoints accept raw CloudMailIn JSON or `{"payload": {...}}`.
+Inference is detached from the request context (`context.Background()`), so a
+caller disconnect does not cancel an in-flight classification.
+
+Do not change `/parse` to return `200` for `order_received` without confirming
+the Home Assistant automation filters on `classification`.
+
+## LLM contract and grounding
+
+Prompt, response schema, and defaults all live in `llm.go`:
+
+- `systemPrompt` — the three-class instructions.
+- `mailResponseFormat` — llama.cpp `json_schema` with an enum and required
+  `classification`, `provider`, `order_number`.
+- `Classification*` constants — keep the enum, tests, README and Python script
+  in sync when adding/renaming classes.
+- `maxBodyChars` (12000) and `cleanBody` — strips images, links, HTML tags,
+  URLs and non-ASCII before prompting.
+
+**Order-number grounding is mandatory.** Small CPU models sometimes change a
+digit, invent one, or copy trailing prose. `verifyOrderNumber`:
+
+1. Accepts the model value only if it appears verbatim in the email.
+2. Otherwise uses a single Amazon `250-1234567-1234567` match.
+3. Otherwise extracts the identifier after `Order #` / `order number`.
+4. Returns `""` when ambiguous.
+
+Preserve or extend these tests in `llm_test.go`; do not weaken grounding.
+
+`scripts/classify_mail.py` is the proven reference implementation used to
+validate the deployed model. If you change the prompt/schema/grounding in Go,
+mirror it there and rerun all fixtures.
+
+## Testing
+
+Tests use `httptest` servers and `stubClassifier`; they must never call the
+real model. Run `go test ./...` before committing. Key patterns:
+
+- `chatResponse(...)` wraps a model answer in a chat-completions envelope.
+- `samplePayload()` builds a CloudMailIn payload.
+- Handler tests cover delivery (`200`), rejected classes (`400`), LLM failure
+  (`502`), bad/empty payloads (`400`), and method checks.
+
+Fixtures live in `fixtures/` and hold the pure payload JSON. The wrapped
+`{"payload": ...}` / string-encoded forms and the YAML fixture are no longer
+used; all fixtures are decoded directly into the payload shape. Decode
+defensively.
+
+## Cluster / runtime
+
+The k3s cluster is reachable with the user's `kubectl` context (namespace
+`default`). Relevant workloads:
+
+| Workload              | Node        | Purpose                                                       |
+| --------------------- | ----------- | ------------------------------------------------------------- |
+| `llm-classifier`      | `node2`     | Old Qwen3-VL-2B (image + text), still the app's configured backend. |
+| `llm-classifier-text` | `node3`     | New text-only Qwen3-4B-Instruct-2507 classifier (no vision).   |
+| `package-assistant`   | `orangepi5` | This service; image `ghcr.io/codingric/package-assistant:main`. |
+
+The new classifier manifest is at `~/src/k3s/manifests/llm-classifier-text.yaml`
+(deployment + ClusterIP service). It pins node3 via `nodeSelector`, downloads
+the GGUF in an init container to
+`/var/lib/rancher/k3s/storage/llm-classifier-text-models`, and exposes
+`http://llm-classifier-text:8080/v1/chat/completions`.
+
+The live `package-assistant` deployment still points at the old classifier by
+ClusterIP (`LLM_API_URL=http://10.43.184.62:8080/...`). Prefer the DNS name
+when switching:
+
+```sh
+kubectl -n default set env deploy/package-assistant \
+  LLM_API_URL=http://llm-classifier-text:8080/v1/chat/completions \
+  LLM_MODEL=/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+kubectl -n default rollout status deploy/package-assistant
+```
+
+Useful checks:
+
+```sh
+kubectl -n default get pods -o wide
+kubectl -n default logs deploy/package-assistant --tail=50
+kubectl -n default port-forward svc/llm-classifier-text 18080:8080
+python3 scripts/classify_mail.py fixtures/delivery.json fixtures/not-delivery.json fixtures/ordered.json
+```
+
+There is no manifest for the `package-assistant` Deployment in this repo; it is
+managed directly in the cluster. Do not assume `kubectl apply` round-trips it.
+
+## Gotchas
+
+- The model returns JSON via constrained decoding, but still validate and trim
+  code fences/prose.
+- `classification` is validated against the three constants; unknown values are
+  an error (`502`), not silently downgraded.
+- Keep `LLM_MODEL` aligned with the deployment's `--model` path when switching
+  backends; llama.cpp expects the loaded model id.
+- The app only decodes `headers.from`, `headers.subject` and `html` from
+  CloudMailIn; `plain` is ignored by the Go service (the Python script prefers
+  it).
+- `/health` only checks HTTP 200 from `/v1/models`; it does not run inference.
+- Never commit API keys. `LLM_API_KEY` is read from the environment only.
+- The classifier hostPath is node-local. If you change the node pin or model,
+  update the init container URL/destination and `--model` together.
+
+## Agent checklist before finishing
+
+1. `gofmt -w . && go vet ./... && go test ./...`
+2. Update `README.md` and this file if endpoints, classes, defaults, or cluster
+   wiring changed.
+3. Keep `scripts/classify_mail.py` in sync with `llm.go`.
+4. Confirm `/parse` still returns `200` only for `delivered`.
+5. If deploying: push to `main` (CI image), then `kubectl rollout restart
+   deploy/package-assistant`; verify with `/health` and a real CloudMailIn test.

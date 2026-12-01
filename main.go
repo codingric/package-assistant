@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -23,19 +24,52 @@ type CloudMailInPayload struct {
 	HTML string `json:"html"`
 }
 
-// ParseRequest is an optional envelope wrapping the CloudMailIn payload as a
-// nested JSON object; the raw payload may also be posted directly.
-type ParseRequest struct {
-	Payload CloudMailInPayload `json:"payload"`
-}
-
 func (p CloudMailInPayload) isEmpty() bool {
 	return p.Headers.From == "" && p.Headers.Subject == "" && p.HTML == ""
 }
 
+// readPayload decodes a CloudMailIn webhook body. Home Assistant's
+// rest_command posts the raw CloudMailIn JSON; other callers may wrap it in a
+// "payload" object. Some senders double-encode the wrapper as a JSON string.
+func readPayload(r *http.Request) (CloudMailInPayload, error) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return CloudMailInPayload{}, fmt.Errorf("reading request body: %w", err)
+	}
+
+	var payload CloudMailInPayload
+	directErr := json.Unmarshal(body, &payload)
+	if directErr == nil && !payload.isEmpty() {
+		return payload, nil
+	}
+
+	var envelope struct {
+		Payload json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(body, &envelope); err == nil && len(envelope.Payload) > 0 {
+		var wrapped CloudMailInPayload
+		if err := json.Unmarshal(envelope.Payload, &wrapped); err == nil && !wrapped.isEmpty() {
+			return wrapped, nil
+		}
+
+		var encoded string
+		if err := json.Unmarshal(envelope.Payload, &encoded); err == nil {
+			if err := json.Unmarshal([]byte(encoded), &wrapped); err == nil && !wrapped.isEmpty() {
+				return wrapped, nil
+			}
+		}
+	}
+
+	if directErr != nil {
+		return CloudMailInPayload{}, fmt.Errorf("decoding JSON payload: %w", directErr)
+	}
+	return CloudMailInPayload{}, fmt.Errorf("empty payload")
+}
+
 // makeParseHandler handles incoming mail payloads from CloudMailIn. It
-// responds only after the LLM has classified the email, so callers must
-// tolerate the inference latency.
+// responds 200 only for completed delivery notifications, preserving the
+// existing Home Assistant notification trigger; every other classification
+// returns 400. Callers must tolerate the inference latency.
 func makeParseHandler(classifier Classifier) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -43,29 +77,10 @@ func makeParseHandler(classifier Classifier) http.HandlerFunc {
 			return
 		}
 
-		body, err := io.ReadAll(r.Body)
+		payload, err := readPayload(r)
 		if err != nil {
-			http.Error(w, "Failed to read request body", http.StatusBadRequest)
-			return
-		}
-
-		// Home Assistant's rest_command posts the raw CloudMailIn JSON;
-		// other callers may wrap it in a "payload" object.
-		var payload CloudMailInPayload
-		if err := json.Unmarshal(body, &payload); err != nil {
-			http.Error(w, "Failed to decode JSON payload", http.StatusBadRequest)
-			return
-		}
-		if payload.isEmpty() {
-			var req ParseRequest
-			if err := json.Unmarshal(body, &req); err == nil {
-				payload = req.Payload
-			}
-		}
-
-		if payload.isEmpty() {
-			log.Printf("Rejecting empty payload from %s, UA %q", clientIP(r), r.UserAgent())
-			http.Error(w, "Empty payload", http.StatusBadRequest)
+			log.Printf("Rejecting payload from %s, UA %q: %v", clientIP(r), r.UserAgent(), err)
+			http.Error(w, "Bad request", http.StatusBadRequest)
 			return
 		}
 
@@ -79,31 +94,51 @@ func makeParseHandler(classifier Classifier) http.HandlerFunc {
 			http.Error(w, "Classification failed", http.StatusBadGateway)
 			return
 		}
-		if !info.IsDelivered {
-			log.Println("Not a delivery")
+		if !info.IsDelivered() {
+			log.Printf("Not a delivery: %s (provider %q, order %q)", info.Classification, info.Provider, info.OrderNumber)
 			http.Error(w, "Not a delivery", http.StatusBadRequest)
 			return
 		}
-		if strings.TrimSpace(info.EvidencePhrase) == "" {
-			log.Println("Delivery claim without evidence phrase; treating as not delivered")
-			http.Error(w, "Not a delivery", http.StatusBadRequest)
-			return
-		}
-		if info.TrackingNumber == "" {
-			log.Println("No tracking number found")
-			http.Error(w, "No tracking number found", http.StatusBadRequest)
-			return
-		}
-		provider := info.Carrier
-		if provider == "" {
-			provider = "Unknown"
-		}
-		log.Printf("Provider: %s, Tracking %s (evidence: %q):", provider, info.TrackingNumber, info.EvidencePhrase)
 
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(H{"tracking": info.TrackingNumber, "provider": provider})
+		log.Printf("Delivery from %s, order %s", info.Provider, info.OrderNumber)
+		writeJSON(w, http.StatusOK, info)
 	}
+}
+
+// makeClassifyHandler classifies any CloudMailIn payload and returns the
+// three-way verdict as JSON, regardless of classification.
+func makeClassifyHandler(classifier Classifier) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Only POST method is accepted", http.StatusMethodNotAllowed)
+			return
+		}
+
+		payload, err := readPayload(r)
+		if err != nil {
+			log.Printf("Rejecting payload from %s, UA %q: %v", clientIP(r), r.UserAgent(), err)
+			http.Error(w, "Bad request", http.StatusBadRequest)
+			return
+		}
+
+		log.Printf("Classifying payload: %s (%s) from %s\n", payload.Headers.Subject, payload.Headers.From, clientIP(r))
+
+		info, err := classifier.Classify(context.Background(), payload)
+		if err != nil {
+			log.Printf("Classification failed: %v", err)
+			http.Error(w, "Classification failed", http.StatusBadGateway)
+			return
+		}
+
+		log.Printf("Classification: %s (provider %q, order %q)", info.Classification, info.Provider, info.OrderNumber)
+		writeJSON(w, http.StatusOK, info)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(value)
 }
 
 // makeHealthHandler reports whether the LLM backend is available, suitable
@@ -123,9 +158,7 @@ func makeHealthHandler(classifier Classifier) http.HandlerFunc {
 			return
 		}
 
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(H{"status": "ok"})
+		writeJSON(w, http.StatusOK, H{"status": "ok"})
 	}
 }
 
@@ -158,6 +191,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/parse", makeParseHandler(client))
+	mux.HandleFunc("/classify", makeClassifyHandler(client))
 	mux.HandleFunc("/health", makeHealthHandler(client))
 
 	port := getenv("PORT", "8080")

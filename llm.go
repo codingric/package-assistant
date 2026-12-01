@@ -16,56 +16,73 @@ import (
 	"github.com/microcosm-cc/bluemonday"
 )
 
-const defaultLLMAPIURL = "http://llm-classifier:8080/v1/chat/completions"
-const defaultLLMModel = "/models/qwen2.5-3b-instruct-q4_k_m.gguf"
+const defaultLLMAPIURL = "http://llm-classifier-text:8080/v1/chat/completions"
+const defaultLLMModel = "/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 
 // maxBodyChars bounds how much of the email body is sent to the model;
 // long prompts dominate inference time on a small CPU-hosted model.
-const maxBodyChars = 8000
+const maxBodyChars = 12000
+
+// Classification values returned by the model.
+const (
+	ClassificationDelivered     = "delivered"
+	ClassificationNotDelivered  = "not_delivered"
+	ClassificationOrderReceived = "order_received"
+)
 
 const systemPrompt = `You classify inbound emails for a package tracking assistant.
-Decide whether the email reports that a package was actually DELIVERED to the recipient, and extract the relevant details.
 
-Rules:
-- is_delivered is true only when the email confirms a completed, past-tense delivery event (e.g. "has been delivered", "was delivered", "was left near the front door", "delivered today", "we delivered your package").
-- Anything about a future or expected delivery is NOT a delivery, even if it mentions today's date: "expected delivery", "estimated delivery", "arriving today", "arriving by", "arriving <date>", "will be delivered", "scheduled for delivery", "delivery date", "out for delivery" all mean is_delivered is false.
-- Order confirmations and order-status emails ("Thanks for your order", "Your order has been placed", subjects like "Ordered: ...") are NOT deliveries. A progress tracker listing "Ordered / Shipped / Out for delivery / Delivered" as step labels is NOT a delivery statement — those words describe steps, not what happened.
-- Shipping confirmations, dispatch notices, customs clearance, arrival at a facility or in the destination country, and delivery reminders are NOT deliveries: is_delivered is false.
-- When in doubt between a completed delivery and an expected one, choose is_delivered false.
-- evidence_phrase is the short quote from the email that best supports your is_delivered decision, or "" if there is none. It must be copied VERBATIM from the email, never paraphrased or invented. When is_delivered is true, evidence_phrase MUST quote the words confirming the completed delivery; if you cannot quote one, is_delivered must be false.
-- tracking_number is the shipment tracking number exactly as written (not an order id), or "" if none is present.
-- carrier is the company delivering the package (e.g. "Amazon", "AliExpress", "Australia Post", "DHL"), taken from the sender or the content, or "" if unknown.
+Choose exactly one label:
+- "delivered": the email confirms a package has already been delivered to the recipient. This must be a completed, past-tense delivery event ("has been delivered", "was delivered", "delivered today", "left at the front door"). A forwarded delivery notification counts too.
+- "order_received": the email confirms a new order was placed or received ("Thanks for your order", "Your order has been placed", subjects starting with "Ordered:"). It is NOT a delivery, even when an order-progress tracker lists "Delivered" as a step label.
+- "not_delivered": everything else. This includes marketing or promotional emails, newsletters, shipping and dispatch notices, customs updates, "out for delivery", expected or estimated delivery dates, failed or missed delivery attempts, and anything ambiguous.
 
-Respond with a JSON object only: {"is_delivered": boolean, "evidence_phrase": string, "carrier": string, "tracking_number": string}`
+Extraction rules:
+- provider: the merchant or carrier behind the email, normalised to a short name such as "Amazon", "AliExpress", "eBay", "Australia Post", "DHL" or "FedEx". Prefer the sender display name or domain. Use "" when unknown.
+- order_number: the merchant's order identifier exactly as written (for example "250-2222222-2222222"), or "" when the email has none. Never put a shipment tracking number here.
+- Copy values verbatim from the email; never invent or paraphrase them.
+- Respond with a single JSON object only.
 
-// deliveryResponseFormat constrains the model output via the llama.cpp
+CRITICAL for order_number: copy it character by character from the email and verify the exact same string appears in the email before answering. Locate the line containing "Order #" or "order number" and copy the identifier that follows it. Do not change, complete or guess any digit. If no order identifier is present, return "". Never return a tracking number.`
+
+// mailResponseFormat constrains the model output via the llama.cpp
 // json_schema response format.
-var deliveryResponseFormat = responseFormat{
+var mailResponseFormat = responseFormat{
 	Type: "json_schema",
 	Schema: jsonSchema{
 		Type: "object",
 		Properties: map[string]any{
-			"is_delivered":    map[string]string{"type": "boolean"},
-			"evidence_phrase": map[string]string{"type": "string"},
-			"carrier":         map[string]string{"type": "string"},
-			"tracking_number": map[string]string{"type": "string"},
+			"classification": map[string]any{
+				"type": "string",
+				"enum": []string{
+					ClassificationDelivered,
+					ClassificationNotDelivered,
+					ClassificationOrderReceived,
+				},
+			},
+			"provider":     map[string]string{"type": "string"},
+			"order_number": map[string]string{"type": "string"},
 		},
-		Required:             []string{"is_delivered", "evidence_phrase", "carrier", "tracking_number"},
+		Required:             []string{"classification", "provider", "order_number"},
 		AdditionalProperties: false,
 	},
 }
 
-// DeliveryInfo is the structured result extracted by the LLM.
-type DeliveryInfo struct {
-	IsDelivered    bool   `json:"is_delivered"`
-	EvidencePhrase string `json:"evidence_phrase"`
-	Carrier        string `json:"carrier"`
-	TrackingNumber string `json:"tracking_number"`
+// MailInfo is the structured classification extracted by the LLM.
+type MailInfo struct {
+	Classification string `json:"classification"`
+	Provider       string `json:"provider"`
+	OrderNumber    string `json:"order_number"`
 }
 
-// Classifier determines whether an email is a delivery notification and extracts its details.
+// IsDelivered reports whether the email confirms a completed delivery.
+func (m *MailInfo) IsDelivered() bool {
+	return m.Classification == ClassificationDelivered
+}
+
+// Classifier classifies an email and extracts its merchant details.
 type Classifier interface {
-	Classify(ctx context.Context, payload CloudMailInPayload) (*DeliveryInfo, error)
+	Classify(ctx context.Context, payload CloudMailInPayload) (*MailInfo, error)
 	Healthy(ctx context.Context) error
 }
 
@@ -130,7 +147,7 @@ type chatCompletionResponse struct {
 }
 
 // Classify sends the email to the LLM and parses its verdict.
-func (c *LLMClient) Classify(ctx context.Context, payload CloudMailInPayload) (*DeliveryInfo, error) {
+func (c *LLMClient) Classify(ctx context.Context, payload CloudMailInPayload) (*MailInfo, error) {
 	emailBody := cleanBody(payload)
 	user := fmt.Sprintf("From: %s\nSubject: %s\nBody:\n%s",
 		payload.Headers.From, payload.Headers.Subject, emailBody)
@@ -142,8 +159,8 @@ func (c *LLMClient) Classify(ctx context.Context, payload CloudMailInPayload) (*
 			{Role: "user", Content: user},
 		},
 		Temperature:    0,
-		MaxTokens:      300,
-		ResponseFormat: deliveryResponseFormat,
+		MaxTokens:      200,
+		ResponseFormat: mailResponseFormat,
 	}
 	data, err := json.Marshal(reqBody)
 	if err != nil {
@@ -184,33 +201,71 @@ func (c *LLMClient) Classify(ctx context.Context, payload CloudMailInPayload) (*
 		return nil, fmt.Errorf("LLM API returned no choices")
 	}
 
-	info, err := parseDeliveryInfo(completion.Choices[0].Message.Content)
+	info, err := parseMailInfo(completion.Choices[0].Message.Content)
 	if err != nil {
 		return nil, err
 	}
-	return verifyDeliveryEvidence(info, payload.Headers.Subject+"\n"+emailBody), nil
+	info.OrderNumber = verifyOrderNumber(info.OrderNumber, payload.Headers.Subject+"\n"+emailBody)
+	return info, nil
 }
 
-// futureDeliveryRegex matches wording that describes an expected, not a
-// completed, delivery; evidence containing it cannot prove a delivery.
-var futureDeliveryRegex = regexp.MustCompile(`(?i)\b(will be|expected|estimated|arriv\w*|scheduled|out for delivery|on its way|due)\b`)
+// Amazon order ids look like 250-2222222-2222222.
+var amazonOrderRegex = regexp.MustCompile(`\b\d{3}-\d{7}-\d{7}\b`)
 
-// verifyDeliveryEvidence downgrades a delivery verdict that is not backed by
-// the email itself: the evidence phrase must appear verbatim in the email and
-// must describe a completed delivery, not a future one or a bare status
-// label such as "Delivered" from an order-progress tracker.
-func verifyDeliveryEvidence(info *DeliveryInfo, emailText string) *DeliveryInfo {
-	if !info.IsDelivered {
-		return info
+// genericOrderRegex captures the identifier after "Order #", "order number"
+// and similar labels. It ends on a digit so trailing prose concatenated by
+// tag stripping (for example "5231034Track") is not included.
+var genericOrderRegex = regexp.MustCompile(`(?i)\border\s*(?:number|no\.?|#|id)\s*[:#-]?\s*([A-Z0-9-]{3,}[0-9])`)
+
+// verifyOrderNumber keeps the model's order number only when it appears
+// verbatim in the email. Small CPU models occasionally change or invent a
+// digit, so an ungrounded value is discarded and the order number is read
+// deterministically from the email instead. Ambiguous emails yield "" rather
+// than a guess.
+func verifyOrderNumber(modelValue, emailText string) string {
+	value := strings.TrimSpace(modelValue)
+	if value != "" && strings.Contains(normalizeForMatch(emailText), normalizeForMatch(value)) {
+		return value
 	}
-	evidence := normalizeForMatch(info.EvidencePhrase)
-	if evidence == "" ||
-		!strings.Contains(normalizeForMatch(emailText), evidence) ||
-		futureDeliveryRegex.MatchString(evidence) ||
-		strings.Trim(evidence, ".!:") == "delivered" {
-		info.IsDelivered = false
+
+	amazon := uniqueStrings(amazonOrderRegex.FindAllString(emailText, -1))
+	if len(amazon) == 1 {
+		return amazon[0]
 	}
-	return info
+
+	candidates := append([]string{}, amazon...)
+	for _, match := range genericOrderRegex.FindAllStringSubmatch(emailText, -1) {
+		candidates = append(candidates, match[1])
+	}
+	candidates = uniqueStrings(candidates)
+
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	var amazonCandidates []string
+	for _, candidate := range candidates {
+		if amazonOrderRegex.MatchString(candidate) && amazonOrderRegex.FindString(candidate) == candidate {
+			amazonCandidates = append(amazonCandidates, candidate)
+		}
+	}
+	amazonCandidates = uniqueStrings(amazonCandidates)
+	if len(amazonCandidates) == 1 {
+		return amazonCandidates[0]
+	}
+	return ""
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	unique := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		unique = append(unique, value)
+	}
+	return unique
 }
 
 // normalizeForMatch lowercases and collapses whitespace so small formatting
@@ -254,9 +309,9 @@ func (c *LLMClient) modelsURL() string {
 	return u.String()
 }
 
-// parseDeliveryInfo unmarshals the model output, tolerating markdown code
-// fences or surrounding prose.
-func parseDeliveryInfo(content string) (*DeliveryInfo, error) {
+// parseMailInfo unmarshals the model output, tolerating markdown code fences
+// or surrounding prose.
+func parseMailInfo(content string) (*MailInfo, error) {
 	content = strings.TrimSpace(content)
 	if i := strings.Index(content, "{"); i >= 0 {
 		content = content[i:]
@@ -265,18 +320,18 @@ func parseDeliveryInfo(content string) (*DeliveryInfo, error) {
 		content = content[:i+1]
 	}
 
-	var info DeliveryInfo
+	var info MailInfo
 	if err := json.Unmarshal([]byte(content), &info); err != nil {
 		return nil, fmt.Errorf("parsing LLM result: %w", err)
 	}
 
-	info.Carrier = strings.TrimSpace(info.Carrier)
-	info.TrackingNumber = strings.TrimSpace(info.TrackingNumber)
-	// The schema forces a string, so the model uses placeholders when no
-	// tracking number exists; normalize them to empty.
-	switch strings.ToLower(info.TrackingNumber) {
-	case "", "not provided", "not available", "n/a", "none", "unknown":
-		info.TrackingNumber = ""
+	info.Classification = strings.TrimSpace(info.Classification)
+	info.Provider = strings.TrimSpace(info.Provider)
+	info.OrderNumber = strings.TrimSpace(info.OrderNumber)
+	switch info.Classification {
+	case ClassificationDelivered, ClassificationNotDelivered, ClassificationOrderReceived:
+	default:
+		return nil, fmt.Errorf("LLM returned unknown classification %q", info.Classification)
 	}
 	return &info, nil
 }

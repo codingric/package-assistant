@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -38,9 +39,9 @@ func testClient(t *testing.T, handler http.Handler) *LLMClient {
 
 func samplePayload() CloudMailInPayload {
 	var p CloudMailInPayload
-	p.Headers.From = "AliExpress <notice@aliexpress.com>"
-	p.Headers.Subject = "Your package has been delivered"
-	p.HTML = `<html><body><p>Hi Redacted,</p><p>Your package <b>3781053936972</b> has been successfully delivered!</p></body></html>`
+	p.Headers.From = "Amazon.com.au <auto-confirm@amazon.com.au>"
+	p.Headers.Subject = "Delivered: Your package"
+	p.HTML = `<html><body><p>Hi Redacted,</p><p>Your order # <b>250-1111111-1111111</b> has been delivered!</p></body></html>`
 	return p
 }
 
@@ -66,137 +67,115 @@ func TestCleanBody_StripsLinksImagesAndNonASCII(t *testing.T) {
 	}
 }
 
-func TestLLMClient_ClassifyDelivery(t *testing.T) {
+func TestLLMClient_ClassifyDelivered(t *testing.T) {
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(chatResponse(`{"is_delivered":true,"evidence_phrase":"has been successfully delivered","carrier":"AliExpress","tracking_number":"3781053936972"}`)))
+		w.Write([]byte(chatResponse(`{"classification":"delivered","provider":"Amazon","order_number":"250-1111111-1111111"}`)))
 	}))
 
 	info, err := client.Classify(context.Background(), samplePayload())
 	require.NoError(t, err)
-	assert.True(t, info.IsDelivered)
-	assert.Equal(t, "3781053936972", info.TrackingNumber)
-	assert.Equal(t, "AliExpress", info.Carrier)
-	assert.Equal(t, "has been successfully delivered", info.EvidencePhrase)
+	assert.Equal(t, ClassificationDelivered, info.Classification)
+	assert.True(t, info.IsDelivered())
+	assert.Equal(t, "Amazon", info.Provider)
+	assert.Equal(t, "250-1111111-1111111", info.OrderNumber)
 }
 
-func TestLLMClient_ClassifyNotDelivery(t *testing.T) {
+func TestLLMClient_ClassifyOrderReceived(t *testing.T) {
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(chatResponse(`{"is_delivered":false,"evidence_phrase":"has arrived in your country/region","carrier":"AliExpress","tracking_number":"3781054117855"}`)))
+		w.Write([]byte(chatResponse(`{"classification":"order_received","provider":"eBay","order_number":"ABC-12345"}`)))
+	}))
+
+	p := samplePayload()
+	p.Headers.From = "eBay <ebay@ebay.com>"
+	p.HTML = `<p>Thanks for your order. Your order number is ABC-12345.</p>`
+
+	info, err := client.Classify(context.Background(), p)
+	require.NoError(t, err)
+	assert.Equal(t, ClassificationOrderReceived, info.Classification)
+	assert.False(t, info.IsDelivered())
+	assert.Equal(t, "eBay", info.Provider)
+	assert.Equal(t, "ABC-12345", info.OrderNumber)
+}
+
+func TestLLMClient_ClassifyNotDelivered(t *testing.T) {
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(chatResponse(`{"classification":"not_delivered","provider":"Amazon","order_number":""}`)))
 	}))
 
 	info, err := client.Classify(context.Background(), samplePayload())
 	require.NoError(t, err)
-	assert.False(t, info.IsDelivered)
+	assert.Equal(t, ClassificationNotDelivered, info.Classification)
+	assert.False(t, info.IsDelivered())
 }
 
-func TestLLMClient_ClassifyNormalizesMissingTracking(t *testing.T) {
+func TestLLMClient_RepairsHallucinatedOrderNumber(t *testing.T) {
+	// The model changed one digit; the email's order number must win.
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(chatResponse(`{"is_delivered":true,"evidence_phrase":"has been successfully delivered","carrier":"Amazon.com","tracking_number":"Not provided"}`)))
+		w.Write([]byte(chatResponse(`{"classification":"delivered","provider":"Amazon","order_number":"250-2222223-2222222"}`)))
 	}))
 
-	info, err := client.Classify(context.Background(), samplePayload())
+	p := samplePayload()
+	p.HTML = `<p>Your order # 250-2222222-2222222 has been delivered.</p>`
+
+	info, err := client.Classify(context.Background(), p)
 	require.NoError(t, err)
-	assert.True(t, info.IsDelivered)
-	assert.Equal(t, "", info.TrackingNumber)
+	assert.Equal(t, "250-2222222-2222222", info.OrderNumber)
 }
 
-func TestLLMClient_UngroundedEvidenceIsNotDelivery(t *testing.T) {
-	// The model claims delivery but quotes words that do not appear in the
-	// email — an expected delivery must not pass as an actual one.
+func TestLLMClient_TrimsTrailingProseFromModelOrderNumber(t *testing.T) {
+	// Tag stripping can concatenate "Track" onto the id; the model may copy
+	// it. The grounded value must still be extracted.
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(chatResponse(`{"is_delivered":true,"evidence_phrase":"was left near the front door","carrier":"AliExpress","tracking_number":"3781053936972"}`)))
+		w.Write([]byte(chatResponse(`{"classification":"delivered","provider":"DHL","order_number":"ABC12345Track"}`)))
 	}))
 
-	info, err := client.Classify(context.Background(), samplePayload())
+	p := samplePayload()
+	p.Headers.From = "DHL <noreply@dhl.com>"
+	p.HTML = `<p>Order number ABC12345 Track package</p><p>Your parcel was delivered.</p>`
+
+	info, err := client.Classify(context.Background(), p)
 	require.NoError(t, err)
-	assert.False(t, info.IsDelivered)
+	assert.Equal(t, "ABC12345", info.OrderNumber)
 }
 
-func TestLLMClient_DeliveryWithoutEvidenceIsNotDelivery(t *testing.T) {
+func TestLLMClient_AmbiguousOrderNumbersBecomeEmpty(t *testing.T) {
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(chatResponse(`{"is_delivered":true,"evidence_phrase":"","carrier":"AliExpress","tracking_number":"3781053936972"}`)))
+		w.Write([]byte(chatResponse(`{"classification":"delivered","provider":"Amazon","order_number":"999-9999999-9999999"}`)))
 	}))
 
-	info, err := client.Classify(context.Background(), samplePayload())
+	p := samplePayload()
+	p.HTML = `<p>Order # 250-1111111-1111111 and order # 251-1111111-2222222 are both delivered.</p>`
+
+	info, err := client.Classify(context.Background(), p)
 	require.NoError(t, err)
-	assert.False(t, info.IsDelivered)
+	assert.Equal(t, "", info.OrderNumber)
 }
 
-func TestLLMClient_EvidenceFromSubjectCounts(t *testing.T) {
+func TestLLMClient_NoOrderNumber(t *testing.T) {
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(chatResponse(`{"is_delivered":true,"evidence_phrase":"Your package has been delivered","carrier":"AliExpress","tracking_number":"3781053936972"}`)))
+		w.Write([]byte(chatResponse(`{"classification":"delivered","provider":"Australia Post","order_number":""}`)))
 	}))
 
-	info, err := client.Classify(context.Background(), samplePayload())
+	p := samplePayload()
+	p.HTML = `<p>Your parcel was delivered and left at reception.</p>`
+
+	info, err := client.Classify(context.Background(), p)
 	require.NoError(t, err)
-	assert.True(t, info.IsDelivered)
-}
-
-func TestLLMClient_FutureEvidenceIsNotDelivery(t *testing.T) {
-	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(chatResponse(`{"is_delivered":true,"evidence_phrase":"Arriving 7 December","carrier":"Amazon","tracking_number":"250-2222222-2222222"}`)))
-	}))
-
-	payload := samplePayload()
-	payload.HTML = `<p>Thanks for your order! Ordered Shipped Out for delivery Delivered Arriving 7 December</p>`
-
-	info, err := client.Classify(context.Background(), payload)
-	require.NoError(t, err)
-	assert.False(t, info.IsDelivered)
-}
-
-func TestLLMClient_OrderConfirmationIsNotDelivery(t *testing.T) {
-	// Reproduces an Amazon order confirmation being misread as a delivery:
-	// the model latches onto the bare "Delivered" step label of the
-	// order-progress tracker, which must not count as evidence.
-	data, err := os.ReadFile("ordered.json")
-	require.NoError(t, err)
-	var payload CloudMailInPayload
-	require.NoError(t, json.Unmarshal(data, &payload))
-
-	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(chatResponse(`{"is_delivered":true,"evidence_phrase":"Delivered","carrier":"Amazon","tracking_number":"250-2222222-2222222"}`)))
-	}))
-
-	info, err := client.Classify(context.Background(), payload)
-	require.NoError(t, err)
-	assert.False(t, info.IsDelivered)
-}
-
-func TestVerifyDeliveryEvidence(t *testing.T) {
-	email := "Subject\nThanks for your order! Ordered Shipped Out for delivery Delivered Arriving 7 December. " +
-		"Your package 3781053936972 has been successfully delivered!"
-	cases := []struct {
-		name     string
-		evidence string
-		want     bool
-	}{
-		{"past-tense statement", "has been successfully delivered", true},
-		{"future arrival date", "Arriving 7 December", false},
-		{"out-for-delivery label", "Out for delivery", false},
-		{"bare delivered label", "Delivered", false},
-		{"bare delivered label with punctuation", "Delivered.", false},
-		{"ungrounded quote", "left at the front door", false},
-		{"empty quote", "", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			info := verifyDeliveryEvidence(&DeliveryInfo{IsDelivered: true, EvidencePhrase: tc.evidence}, email)
-			assert.Equal(t, tc.want, info.IsDelivered)
-		})
-	}
+	assert.Equal(t, "", info.OrderNumber)
 }
 
 func TestLLMClient_ClassifyToleratesCodeFences(t *testing.T) {
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(chatResponse("```json\n{\"is_delivered\":true,\"evidence_phrase\":\"has been successfully delivered\",\"carrier\":\"Amazon.com\",\"tracking_number\":\"249-4398134-5142202\"}\n```")))
+		w.Write([]byte(chatResponse("```json\n{\"classification\":\"order_received\",\"provider\":\"Amazon\",\"order_number\":\"250-2222222-2222222\"}\n```")))
 	}))
 
-	info, err := client.Classify(context.Background(), samplePayload())
+	p := samplePayload()
+	p.HTML = `<p>Thanks for your order. Order # 250-2222222-2222222</p>`
+
+	info, err := client.Classify(context.Background(), p)
 	require.NoError(t, err)
-	assert.True(t, info.IsDelivered)
-	assert.Equal(t, "249-4398134-5142202", info.TrackingNumber)
-	assert.Equal(t, "Amazon.com", info.Carrier)
+	assert.Equal(t, ClassificationOrderReceived, info.Classification)
+	assert.Equal(t, "250-2222222-2222222", info.OrderNumber)
 }
 
 func TestLLMClient_RequestFormat(t *testing.T) {
@@ -205,7 +184,7 @@ func TestLLMClient_RequestFormat(t *testing.T) {
 	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotBody, _ = io.ReadAll(r.Body)
-		w.Write([]byte(chatResponse(`{"is_delivered":true,"evidence_phrase":"x","carrier":"x","tracking_number":"1"}`)))
+		w.Write([]byte(chatResponse(`{"classification":"delivered","provider":"Amazon","order_number":"250-1111111-1111111"}`)))
 	}))
 	client.apiKey = "secret"
 
@@ -217,22 +196,29 @@ func TestLLMClient_RequestFormat(t *testing.T) {
 	var req chatCompletionRequest
 	require.NoError(t, json.Unmarshal(gotBody, &req))
 	assert.Equal(t, "test-model", req.Model)
+	assert.Equal(t, float64(0), req.Temperature)
+	assert.Equal(t, 200, req.MaxTokens)
 	assert.Equal(t, "json_schema", req.ResponseFormat.Type)
 	assert.Equal(t, "object", req.ResponseFormat.Schema.Type)
 	assert.ElementsMatch(t,
-		[]string{"is_delivered", "evidence_phrase", "carrier", "tracking_number"},
+		[]string{"classification", "provider", "order_number"},
 		req.ResponseFormat.Schema.Required)
-	assert.Contains(t, req.ResponseFormat.Schema.Properties, "is_delivered")
 	assert.False(t, req.ResponseFormat.Schema.AdditionalProperties)
+
+	classification, ok := req.ResponseFormat.Schema.Properties["classification"].(map[string]any)
+	require.True(t, ok)
+	assert.ElementsMatch(t,
+		[]any{ClassificationDelivered, ClassificationNotDelivered, ClassificationOrderReceived},
+		classification["enum"])
 
 	require.Len(t, req.Messages, 2)
 	assert.Equal(t, "system", req.Messages[0].Role)
 	assert.Equal(t, "user", req.Messages[1].Role)
 
 	user := req.Messages[1].Content
-	assert.Contains(t, user, "AliExpress <notice@aliexpress.com>")
-	assert.Contains(t, user, "Your package has been delivered")
-	assert.Contains(t, user, "3781053936972")
+	assert.Contains(t, user, "Amazon.com.au")
+	assert.Contains(t, user, "Delivered: Your package")
+	assert.Contains(t, user, "250-1111111-1111111")
 	assert.NotContains(t, user, "<b>", "HTML tags should be stripped from the body")
 }
 
@@ -255,18 +241,58 @@ func TestLLMClient_ClassifyInvalidJSON(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestLLMClient_ClassifyUnknownClassification(t *testing.T) {
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(chatResponse(`{"classification":"maybe","provider":"","order_number":""}`)))
+	}))
+
+	_, err := client.Classify(context.Background(), samplePayload())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown classification")
+}
+
+func TestNewLLMClientFromEnv_Defaults(t *testing.T) {
+	t.Setenv("LLM_API_URL", "")
+	t.Setenv("LLM_MODEL", "")
+	t.Setenv("LLM_API_KEY", "")
+
+	client := NewLLMClientFromEnv()
+	assert.Equal(t, "http://llm-classifier-text:8080/v1/chat/completions", client.apiURL)
+	assert.Equal(t, "/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf", client.model)
+	assert.Equal(t, "", client.apiKey)
+}
+
+func TestNewLLMClientFromEnv_Overrides(t *testing.T) {
+	t.Setenv("LLM_API_URL", "http://example.test/v1/chat/completions")
+	t.Setenv("LLM_MODEL", "custom-model")
+	t.Setenv("LLM_API_KEY", "secret")
+
+	client := NewLLMClientFromEnv()
+	assert.Equal(t, "http://example.test/v1/chat/completions", client.apiURL)
+	assert.Equal(t, "custom-model", client.model)
+	assert.Equal(t, "secret", client.apiKey)
+}
+
 type stubClassifier struct {
-	info      *DeliveryInfo
+	info      *MailInfo
 	err       error
 	healthErr error
 }
 
-func (s stubClassifier) Classify(_ context.Context, _ CloudMailInPayload) (*DeliveryInfo, error) {
+func (s stubClassifier) Classify(_ context.Context, _ CloudMailInPayload) (*MailInfo, error) {
 	return s.info, s.err
 }
 
 func (s stubClassifier) Healthy(_ context.Context) error {
 	return s.healthErr
+}
+
+func deliveredInfo() *MailInfo {
+	return &MailInfo{
+		Classification: ClassificationDelivered,
+		Provider:       "Amazon",
+		OrderNumber:    "250-1111111-1111111",
+	}
 }
 
 func postPayload(t *testing.T, handler http.HandlerFunc) *httptest.ResponseRecorder {
@@ -279,72 +305,44 @@ func postPayload(t *testing.T, handler http.HandlerFunc) *httptest.ResponseRecor
 }
 
 func TestHandler_Delivery(t *testing.T) {
-	handler := makeParseHandler(stubClassifier{info: &DeliveryInfo{
-		IsDelivered:    true,
-		Carrier:        "AliExpress",
-		TrackingNumber: "3781053936972",
-		EvidencePhrase: "has been successfully delivered",
-	}})
+	handler := makeParseHandler(stubClassifier{info: deliveredInfo()})
 
 	rec := postPayload(t, handler)
 	assert.Equal(t, http.StatusOK, rec.Code)
 
-	var resp H
+	var resp MailInfo
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Equal(t, "3781053936972", resp["tracking"])
-	assert.Equal(t, "AliExpress", resp["provider"])
+	assert.Equal(t, ClassificationDelivered, resp.Classification)
+	assert.Equal(t, "Amazon", resp.Provider)
+	assert.Equal(t, "250-1111111-1111111", resp.OrderNumber)
 }
 
 func TestHandler_WrappedPayload(t *testing.T) {
-	handler := makeParseHandler(stubClassifier{info: &DeliveryInfo{
-		IsDelivered:    true,
-		Carrier:        "AliExpress",
-		TrackingNumber: "3781053936972",
-		EvidencePhrase: "has been successfully delivered",
-	}})
+	handler := makeParseHandler(stubClassifier{info: deliveredInfo()})
 
-	body, _ := json.Marshal(ParseRequest{Payload: samplePayload()})
+	body, _ := json.Marshal(map[string]any{"payload": samplePayload()})
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(body)))
 	rec := httptest.NewRecorder()
 	handler(rec, req)
 
 	assert.Equal(t, http.StatusOK, rec.Code)
-	assert.Contains(t, rec.Body.String(), `"tracking":"3781053936972"`)
+	assert.Contains(t, rec.Body.String(), `"order_number":"250-1111111-1111111"`)
 }
 
-func TestHandler_UnknownProvider(t *testing.T) {
-	handler := makeParseHandler(stubClassifier{info: &DeliveryInfo{
-		IsDelivered:    true,
-		TrackingNumber: "3781053936972",
-		EvidencePhrase: "has been successfully delivered",
-	}})
-
-	rec := postPayload(t, handler)
-	assert.Equal(t, http.StatusOK, rec.Code)
-	assert.Contains(t, rec.Body.String(), `"provider":"Unknown"`)
-}
-
-func TestHandler_NotDelivery(t *testing.T) {
-	handler := makeParseHandler(stubClassifier{info: &DeliveryInfo{IsDelivered: false}})
-
-	rec := postPayload(t, handler)
-	assert.Equal(t, http.StatusBadRequest, rec.Code)
-}
-
-func TestHandler_DeliveryWithoutEvidenceRejected(t *testing.T) {
-	handler := makeParseHandler(stubClassifier{info: &DeliveryInfo{
-		IsDelivered:    true,
-		TrackingNumber: "3781053936972",
-		Carrier:        "AliExpress",
+func TestHandler_OrderReceivedRejected(t *testing.T) {
+	handler := makeParseHandler(stubClassifier{info: &MailInfo{
+		Classification: ClassificationOrderReceived,
+		Provider:       "Amazon",
+		OrderNumber:    "250-2222222-2222222",
 	}})
 
 	rec := postPayload(t, handler)
 	assert.Equal(t, http.StatusBadRequest, rec.Code,
-		"a delivered verdict without an evidence phrase must not raise a notification")
+		"order confirmations must not trigger the delivery notification")
 }
 
-func TestHandler_NoTrackingNumber(t *testing.T) {
-	handler := makeParseHandler(stubClassifier{info: &DeliveryInfo{IsDelivered: true}})
+func TestHandler_NotDeliveredRejected(t *testing.T) {
+	handler := makeParseHandler(stubClassifier{info: &MailInfo{Classification: ClassificationNotDelivered}})
 
 	rec := postPayload(t, handler)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
@@ -369,9 +367,9 @@ type spyClassifier struct {
 	called bool
 }
 
-func (s *spyClassifier) Classify(_ context.Context, _ CloudMailInPayload) (*DeliveryInfo, error) {
+func (s *spyClassifier) Classify(_ context.Context, _ CloudMailInPayload) (*MailInfo, error) {
 	s.called = true
-	return &DeliveryInfo{}, nil
+	return &MailInfo{}, nil
 }
 
 func (s *spyClassifier) Healthy(_ context.Context) error {
@@ -389,6 +387,51 @@ func TestHandler_EmptyPayloadRejected(t *testing.T) {
 
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.False(t, spy.called, "empty payload must not reach the LLM")
+}
+
+func TestHandler_MethodNotAllowed(t *testing.T) {
+	handler := makeParseHandler(stubClassifier{})
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+}
+
+func TestClassifyHandler_ReturnsEveryClass(t *testing.T) {
+	cases := []*MailInfo{
+		deliveredInfo(),
+		{Classification: ClassificationOrderReceived, Provider: "eBay", OrderNumber: "ABC-12345"},
+		{Classification: ClassificationNotDelivered, Provider: "Amazon"},
+	}
+	for _, info := range cases {
+		t.Run(info.Classification, func(t *testing.T) {
+			handler := makeClassifyHandler(stubClassifier{info: info})
+			rec := postPayload(t, handler)
+
+			assert.Equal(t, http.StatusOK, rec.Code)
+
+			var resp MailInfo
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.Equal(t, info.Classification, resp.Classification)
+			assert.Equal(t, info.Provider, resp.Provider)
+			assert.Equal(t, info.OrderNumber, resp.OrderNumber)
+		})
+	}
+}
+
+func TestClassifyHandler_ClassifierError(t *testing.T) {
+	handler := makeClassifyHandler(stubClassifier{err: errors.New("LLM unreachable")})
+
+	rec := postPayload(t, handler)
+	assert.Equal(t, http.StatusBadGateway, rec.Code)
+}
+
+func TestClassifyHandler_MethodNotAllowed(t *testing.T) {
+	handler := makeClassifyHandler(stubClassifier{})
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
 }
 
 func TestHealthHandler_OK(t *testing.T) {
@@ -450,10 +493,55 @@ func TestLLMClient_HealthyUnavailable(t *testing.T) {
 	require.Error(t, client.Healthy(context.Background()))
 }
 
-func TestHandler_MethodNotAllowed(t *testing.T) {
-	handler := makeParseHandler(stubClassifier{})
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	rec := httptest.NewRecorder()
-	handler(rec, req)
-	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+// loadCloudMailInFixture reads a CloudMailIn fixture from the fixtures/
+// directory. Fixtures hold the pure payload JSON that the app decodes into a
+// CloudMailInPayload; wrapped or string-encoded envelope forms are not used
+// here.
+func loadCloudMailInFixture(t *testing.T, name string) CloudMailInPayload {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("fixtures", name))
+	require.NoError(t, err)
+	var payload CloudMailInPayload
+	require.NoError(t, json.Unmarshal(data, &payload))
+	return payload
+}
+
+func TestLLMClient_DeliveryFixture(t *testing.T) {
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(chatResponse(`{"classification":"delivered","provider":"Amazon","order_number":"250-1111111-1111111"}`)))
+	}))
+
+	info, err := client.Classify(context.Background(), loadCloudMailInFixture(t, "delivery.json"))
+	require.NoError(t, err)
+
+	assert.Equal(t, ClassificationDelivered, info.Classification)
+	assert.True(t, info.IsDelivered())
+	assert.Equal(t, "Amazon", info.Provider)
+	assert.Equal(t, "250-1111111-1111111", info.OrderNumber)
+}
+
+func TestLLMClient_OrderFixture(t *testing.T) {
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(chatResponse(`{"classification":"order_received","provider":"Amazon","order_number":"250-2222222-2222222"}`)))
+	}))
+
+	info, err := client.Classify(context.Background(), loadCloudMailInFixture(t, "ordered.json"))
+	require.NoError(t, err)
+
+	assert.Equal(t, ClassificationOrderReceived, info.Classification)
+	assert.False(t, info.IsDelivered())
+	assert.Equal(t, "Amazon", info.Provider)
+	assert.Equal(t, "250-2222222-2222222", info.OrderNumber)
+}
+
+func TestLLMClient_NotDeliveryFixture(t *testing.T) {
+	client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(chatResponse(`{"classification":"not_delivered","provider":"Amazon","order_number":""}`)))
+	}))
+
+	info, err := client.Classify(context.Background(), loadCloudMailInFixture(t, "not-delivery.json"))
+	require.NoError(t, err)
+
+	assert.Equal(t, ClassificationNotDelivered, info.Classification)
+	assert.False(t, info.IsDelivered())
 }

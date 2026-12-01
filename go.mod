@@ -1,4 +1,4 @@
-module pacakage-assistant
+module package-assistant
 
 go 1.25.1
 
