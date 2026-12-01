@@ -113,6 +113,9 @@ Fixtures live in `fixtures/` and hold the pure payload JSON. The wrapped
 used; all fixtures are decoded directly into the payload shape. Decode
 defensively.
 
+Fixture files must stay PII-free — see the strict PII rule under Gotchas. When
+adding new fixtures, author them with redaction placeholders from the start.
+
 ## Cluster / runtime
 
 The k3s cluster is reachable with the user's `kubectl` context (namespace
@@ -155,6 +158,16 @@ managed directly in the cluster. Do not assume `kubectl apply` round-trips it.
 
 ## Gotchas
 
+- **Strict PII rule for fixtures.** `fixtures/*.json` must never contain
+  personally identifiable information (PII): real email addresses (personal
+  mailboxes, recipient addresses, human senders), real personal names (first or
+  last), home addresses, phone numbers, or personal locations (city/state).
+  Use neutral placeholders instead: `user@example.com`, `Redacted Sender`,
+  `Redacted`, `redacted-domain`, `Redacted – REDACTED`. Merchant service
+  addresses/domains (e.g. `amazon.com.au`, `amazonses.com`, relay domains) are
+  acceptable. Before committing any fixture change, scan for and scrub PII
+  (names, emails, addresses, locations, phones). Never paste real payloads into
+  the repo.
 - The model returns JSON via constrained decoding, but still validate and trim
   code fences/prose.
 - `classification` is validated against the three constants; unknown values are
