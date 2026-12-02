@@ -3,6 +3,49 @@
 Guidance for coding agents working on **package-assistant**. Keep this file
 current when you change behaviour, defaults, or the cluster setup.
 
+## PII policy — this repo is public
+
+`github.com/codingric/package-assistant` is **public**. Everything pushed is
+world-readable and stays in git history forever, even after a later "removed
+the PII" commit. Treat every commit and push as a publication step.
+
+**Never commit or push PII.** PII is anything that identifies a real person
+or their household:
+
+- real names (first or last, and the person's own address block)
+- personal email addresses and personal domains (not just the local part)
+- street addresses, suburb/city/state, postcodes, phone numbers
+- order, tracking or account ids tied to a real purchase
+- raw webhook payloads, Home Assistant state exports, cluster dumps, logs or
+  screenshots taken from real use
+
+Merchant/platform addresses (`amazon.com.au`, `amazonses.com`,
+`cloudmailin.net`) are fine — the person's identity is not.
+
+Rules:
+
+1. **Scrub at the source.** Redact before the data enters the repo, not
+   afterwards. Placeholders to use: `user@example.com`, `Redacted Sender`,
+   `Redacted`, `redacted-domain`, `Redacted – REDACTED`.
+2. **Stage deliberately.** `git add` the paths you mean; never `git add -A` or
+   `git add .` in a tree that holds raw payloads or dumps.
+3. **Read the diff before committing.** `git diff --cached` — check every added
+   line, including inside long JSON/HTML blobs and in the commit message.
+   Fixtures and test payloads count as data, not just "code".
+4. **Check before pushing.** Review `git log --oneline origin/main..HEAD` plus
+   the staged content. A leak that reached the remote is published: scrub it
+   and rewrite history — a follow-up commit does not unpublish anything.
+5. **Leaks already in history.** Say so explicitly, then rewrite with
+   `git filter-repo --path <path> --invert-paths` (or `--replace-text`) and
+   force-push. Old blobs stay reachable by SHA and in forks/caches, so also
+   treat the leaked identifier as public: rotate it if it is still in use.
+6. **Dumps stay outside the repo.** Put raw payloads, HA exports and
+   kube/cluster dumps in `/tmp` or elsewhere, and keep them out of
+   `.gitignore`-tracked paths.
+
+If asked to "just commit it" while the diff holds personal data, redact
+first and say what you redacted.
+
 ## What this service is
 
 A small Go HTTP service that receives CloudMailIn email webhooks and classifies
@@ -51,7 +94,7 @@ The cluster deployment uses that floating `:main` tag with
 | `llm.go`              | LLM client, prompt, JSON schema, order-number grounding, HTML cleaning. |
 | `llm_test.go`         | Unit tests with `httptest` fakes; no real inference.                    |
 | `scripts/classify_mail.py` | Python reference client with the same prompt/schema/grounding.     |
-| `fixtures/delivery.json`, `fixtures/ordered.json`, `fixtures/not-delivery.json` | Real CloudMailIn fixtures (see Gotchas). |
+| `fixtures/delivery.json`, `fixtures/ordered.json`, `fixtures/not-delivery.json`, `fixtures/shipped.json` | Real CloudMailIn fixtures (see Gotchas). |
 | `Dockerfile`          | Static Go build, Alpine runtime, port 8080.                             |
 
 The Go module path is `package-assistant` (formerly `pacakage-assistant`; fixed
@@ -92,6 +135,22 @@ digit, invent one, or copy trailing prose. `verifyOrderNumber`:
 3. Otherwise extracts the identifier after `Order #` / `order number`.
 4. Returns `""` when ambiguous.
 
+**Classification grounding is mandatory too.** `verifyClassification`
+downgrades a verdict the email does not support, and never upgrades one:
+
+- `delivered` requires completed-delivery wording (`was delivered`,
+  `delivered today`, `was left near the front door`) or a `Delivered:` subject.
+- `order_received` requires order-placement wording (`Thanks for your order`)
+  or an `Ordered:` subject.
+- Anything else becomes `not_delivered`.
+
+This is what keeps a package that is only **shipped and in transit** out of the
+delivery notification. Such emails say "Your package was shipped!" and "Arriving
+tomorrow", and their progress tracker lists "Ordered / Shipped / Out for
+delivery / Delivered" — that last word is a step still to come, not a delivery
+statement. Both the 2B VL and the 4B text model misclassify such mail without
+this guard (the 2B called a shipped parcel `delivered`).
+
 Preserve or extend these tests in `llm_test.go`; do not weaken grounding.
 
 `scripts/classify_mail.py` is the proven reference implementation used to
@@ -112,6 +171,17 @@ Fixtures live in `fixtures/` and hold the pure payload JSON. The wrapped
 `{"payload": ...}` / string-encoded forms and the YAML fixture are no longer
 used; all fixtures are decoded directly into the payload shape. Decode
 defensively.
+
+| Fixture            | Ground truth                                             |
+| ------------------ | -------------------------------------------------------- |
+| `delivery.json`    | `delivered`, order `250-1111111-1111111`                 |
+| `ordered.json`     | `order_received`, order `250-2222222-2222222`           |
+| `not-delivery.json`| `not_delivered`, no order                                |
+| `shipped.json`     | `not_delivered`, order `250-3333333-3333333` (in transit) |
+
+`shipped.json` is the regression case for the classification guard: its
+progress tracker lists "Delivered" as a step, and both models call it
+delivered without `verifyClassification`.
 
 Fixture files must stay PII-free — see the strict PII rule under Gotchas. When
 adding new fixtures, author them with redaction placeholders from the start.
@@ -167,7 +237,8 @@ managed directly in the cluster. Do not assume `kubectl apply` round-trips it.
   addresses/domains (e.g. `amazon.com.au`, `amazonses.com`, relay domains) are
   acceptable. Before committing any fixture change, scan for and scrub PII
   (names, emails, addresses, locations, phones). Never paste real payloads into
-  the repo.
+  the repo. See "PII policy" above — the rule covers every file and every push,
+  not just fixtures.
 - The model returns JSON via constrained decoding, but still validate and trim
   code fences/prose.
 - `classification` is validated against the three constants; unknown values are
@@ -189,5 +260,10 @@ managed directly in the cluster. Do not assume `kubectl apply` round-trips it.
    wiring changed.
 3. Keep `scripts/classify_mail.py` in sync with `llm.go`.
 4. Confirm `/parse` still returns `200` only for `delivered`.
-5. If deploying: push to `main` (CI image), then `kubectl rollout restart
+5. PII scan before commit: `git diff --cached` plus
+   `grep -rniE '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|redacted-domain' \
+   $(git diff --cached --name-only)` — every hit must be a placeholder
+   (`user@example.com`, `redacted-domain`, `REDACTED`), never a real address
+   or domain. Also `git log --oneline origin/main..HEAD` before pushing.
+6. If deploying: push to `main` (CI image), then `kubectl rollout restart
    deploy/package-assistant`; verify with `/health` and a real CloudMailIn test.

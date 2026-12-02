@@ -1,0 +1,10 @@
+# Compiled binary (built by the Dockerfile from source)
+/package-assistant
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local CloudMailIn / Home Assistant payload dumps — may contain PII
+/event.yaml
+*.event.yaml

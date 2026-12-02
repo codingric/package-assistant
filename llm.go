@@ -34,8 +34,10 @@ const systemPrompt = `You classify inbound emails for a package tracking assista
 
 Choose exactly one label:
 - "delivered": the email confirms a package has already been delivered to the recipient. This must be a completed, past-tense delivery event ("has been delivered", "was delivered", "delivered today", "left at the front door"). A forwarded delivery notification counts too.
-- "order_received": the email confirms a new order was placed or received ("Thanks for your order", "Your order has been placed", subjects starting with "Ordered:"). It is NOT a delivery, even when an order-progress tracker lists "Delivered" as a step label.
-- "not_delivered": everything else. This includes marketing or promotional emails, newsletters, shipping and dispatch notices, customs updates, "out for delivery", expected or estimated delivery dates, failed or missed delivery attempts, and anything ambiguous.
+- "order_received": the email confirms a NEW order was placed ("Thanks for your order", "Your order has been placed", "we have received your order", subjects starting with "Ordered:"). A shipping notice ("Shipped:", "Your package was shipped", "Arriving tomorrow") is NOT an order confirmation.
+- "not_delivered": everything else. This includes marketing or promotional emails, newsletters, shipping and dispatch notices ("Shipped:", "Your package was shipped", "Arriving <date>", "Out for delivery", "On the way"), customs updates, expected or estimated delivery dates, failed or missed delivery attempts, and anything ambiguous.
+
+Tracker rule: an order-progress tracker that lists the steps "Ordered / Shipped / Out for delivery / Delivered" shows the steps still to come; those labels are not statements of fact. Classify by what the email itself says: "Your package was shipped!" means shipped, "Thanks for your order!" means the order was placed.
 
 Extraction rules:
 - provider: the merchant or carrier behind the email, normalised to a short name such as "Amazon", "AliExpress", "eBay", "Australia Post", "DHL" or "FedEx". Prefer the sender display name or domain. Use "" when unknown.
@@ -206,7 +208,56 @@ func (c *LLMClient) Classify(ctx context.Context, payload CloudMailInPayload) (*
 		return nil, err
 	}
 	info.OrderNumber = verifyOrderNumber(info.OrderNumber, payload.Headers.Subject+"\n"+emailBody)
+	info.Classification = verifyClassification(info.Classification, payload.Headers.Subject, emailBody)
 	return info, nil
+}
+
+// completedDeliveryRegex matches wording that reports a completed delivery.
+// Past-tense wording is required on purpose: an order-progress tracker lists
+// "Delivered" as one of its step labels ("Ordered / Shipped / Out for
+// delivery / Delivered"), and that bare label is not a delivery statement.
+var completedDeliveryRegex = regexp.MustCompile(`(?i)\b(?:has been|have been|had been|was|were|is)\s+delivered\b|\bdelivered\s+(?:today|yesterday|on\s+\w+)\b|\b(?:was|were)\s+left\b|\bdelivery\s+(?:confirmed|completed)\b`)
+
+// orderPlacedRegex matches wording that reports a new order being placed.
+var orderPlacedRegex = regexp.MustCompile(`(?i)\bthanks for your order\b|\byour order (?:has been|has|was|is) (?:placed|received|confirmed)\b|\bwe(?:'ve| have) received your order\b|\border (?:received|confirmed)\b`)
+
+// verifyClassification downgrades a verdict the email does not support.
+//
+// A "delivered" verdict needs completed-delivery wording. A shipping notice
+// ("Your package was shipped!", "Arriving tomorrow") and a tracker that lists
+// "Delivered" as a step are not deliveries, and a small model often reads
+// them as such.
+//
+// A "order_received" verdict needs order-placement wording, so a dispatch
+// notice is not mistaken for an order confirmation.
+//
+// Verdicts are never upgraded: only the model can mark a delivery.
+func verifyClassification(classification, subject, body string) string {
+	text := subject + "\n" + body
+	switch classification {
+	case ClassificationDelivered:
+		if !completedDeliveryRegex.MatchString(text) && !hasSubjectPrefix(subject, "delivered") {
+			return ClassificationNotDelivered
+		}
+	case ClassificationOrderReceived:
+		if !orderPlacedRegex.MatchString(text) && !hasSubjectPrefix(subject, "ordered") {
+			return ClassificationNotDelivered
+		}
+	}
+	return classification
+}
+
+// hasSubjectPrefix reports whether the subject starts with the given word,
+// ignoring a "Fwd:"/"Re:" prefix.
+func hasSubjectPrefix(subject, word string) bool {
+	subject = strings.TrimSpace(subject)
+	for _, prefix := range []string{"fwd:", "fw:", "re:"} {
+		if len(subject) >= len(prefix) && strings.EqualFold(subject[:len(prefix)], prefix) {
+			subject = strings.TrimSpace(subject[len(prefix):])
+			break
+		}
+	}
+	return len(subject) >= len(word) && strings.EqualFold(subject[:len(word)], word)
 }
 
 // Amazon order ids look like 250-2222222-2222222.

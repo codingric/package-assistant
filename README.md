@@ -16,6 +16,16 @@ deterministically from the email (Amazon `250-1234567-1234567` ids or text
 following "Order #"/"order number"). Ambiguous emails return `""` instead of a
 guess. A model that changes one digit cannot corrupt the result.
 
+Classifications are grounded the same way. A `delivered` verdict must be backed
+by completed-delivery wording ("was delivered", "delivered today", "was left
+near the front door"); a `order_received` verdict must be backed by
+order-placement wording ("Thanks for your order"). A verdict the email does not
+support is downgraded to `not_delivered` — never upgraded. This is what keeps a
+package that is merely **shipped and in transit** out of the delivery
+notification: such emails say "Your package was shipped!" and "Arriving
+tomorrow", and their progress tracker lists "Delivered" only as a step still to
+come.
+
 The service responds only after inference completes, so callers must tolerate
 the latency (tens of seconds per email on a small CPU-hosted model).
 

@@ -25,8 +25,10 @@ SYSTEM_PROMPT = """You classify inbound emails for a package tracking assistant.
 
 Choose exactly one label:
 - "delivered": the email confirms a package has already been delivered to the recipient. This must be a completed, past-tense delivery event ("has been delivered", "was delivered", "delivered today", "left at the front door"). A forwarded delivery notification counts too.
-- "order_received": the email confirms a new order was placed or received ("Thanks for your order", "Your order has been placed", subjects starting with "Ordered:"). It is NOT a delivery, even when an order-progress tracker lists "Delivered" as a step label.
-- "not_delivered": everything else. This includes marketing or promotional emails, newsletters, shipping and dispatch notices, customs updates, "out for delivery", expected or estimated delivery dates, failed or missed delivery attempts, and anything ambiguous.
+- "order_received": the email confirms a NEW order was placed ("Thanks for your order", "Your order has been placed", "we have received your order", subjects starting with "Ordered:"). A shipping notice ("Shipped:", "Your package was shipped", "Arriving tomorrow") is NOT an order confirmation.
+- "not_delivered": everything else. This includes marketing or promotional emails, newsletters, shipping and dispatch notices ("Shipped:", "Your package was shipped", "Arriving <date>", "Out for delivery", "On the way"), customs updates, expected or estimated delivery dates, failed or missed delivery attempts, and anything ambiguous.
+
+Tracker rule: an order-progress tracker that lists the steps "Ordered / Shipped / Out for delivery / Delivered" shows the steps still to come; those labels are not statements of fact. Classify by what the email itself says: "Your package was shipped!" means shipped, "Thanks for your order!" means the order was placed.
 
 Extraction rules:
 - provider: the merchant or carrier behind the email, normalised to a short name such as "Amazon", "AliExpress", "eBay", "Australia Post", "DHL" or "FedEx". Prefer the sender display name or domain. Use "" when unknown.
@@ -65,6 +67,58 @@ AMAZON_ORDER = re.compile(r"\b\d{3}-\d{7}-\d{7}\b")
 GENERIC_ORDER = re.compile(
     r"(?i)\border\s*(?:number|no\.?|#|id)\s*[:#-]?\s*([A-Z0-9][A-Z0-9-]{4,})"
 )
+
+# Completed-delivery wording. Past tense is required on purpose: an
+# order-progress tracker lists "Delivered" as one of its step labels, and that
+# bare label is not a delivery statement.
+COMPLETED_DELIVERY = re.compile(
+    r"(?i)\b(?:has been|have been|had been|was|were|is)\s+delivered\b"
+    r"|\bdelivered\s+(?:today|yesterday|on\s+\w+)\b"
+    r"|\b(?:was|were)\s+left\b"
+    r"|\bdelivery\s+(?:confirmed|completed)\b"
+)
+
+# Wording that reports a new order being placed.
+ORDER_PLACED = re.compile(
+    r"(?i)\bthanks for your order\b"
+    r"|\byour order (?:has been|has|was|is) (?:placed|received|confirmed)\b"
+    r"|\bwe(?:'ve| have) received your order\b"
+    r"|\border (?:received|confirmed)\b"
+)
+
+
+def has_subject_prefix(subject: str, word: str) -> bool:
+    """Report whether the subject starts with the given word.
+
+    A "Fwd:"/"Re:" prefix is ignored.
+    """
+    subject = subject.strip()
+    for prefix in ("fwd:", "fw:", "re:"):
+        if subject.lower().startswith(prefix):
+            subject = subject[len(prefix) :].strip()
+            break
+    return subject.lower().startswith(word)
+
+
+def verify_classification(classification: str, subject: str, body: str) -> str:
+    """Downgrade a verdict the email does not support.
+
+    A "delivered" verdict needs completed-delivery wording: a shipping notice
+    ("Your package was shipped!", "Arriving tomorrow") and a tracker that
+    lists "Delivered" as a step are not deliveries. A "order_received" verdict
+    needs order-placement wording, so a dispatch notice is not mistaken for an
+    order confirmation. Verdicts are never upgraded.
+    """
+    text = subject + "\n" + body
+    if classification == "delivered":
+        if not COMPLETED_DELIVERY.search(text) and not has_subject_prefix(
+            subject, "delivered"
+        ):
+            return "not_delivered"
+    elif classification == "order_received":
+        if not ORDER_PLACED.search(text) and not has_subject_prefix(subject, "ordered"):
+            return "not_delivered"
+    return classification
 
 
 def normalize(value: str) -> str:
@@ -160,6 +214,9 @@ def classify(payload: dict) -> dict:
         content = content[start : end + 1]
     parsed = json.loads(content)
     parsed["order_number"] = verify_order_number(parsed, user)
+    parsed["classification"] = verify_classification(
+        parsed["classification"], headers.get("subject", ""), body
+    )
     return parsed
 
 

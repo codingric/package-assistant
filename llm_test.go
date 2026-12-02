@@ -545,3 +545,61 @@ func TestLLMClient_NotDeliveryFixture(t *testing.T) {
 	assert.Equal(t, ClassificationNotDelivered, info.Classification)
 	assert.False(t, info.IsDelivered())
 }
+
+// A shipping notice is neither a delivery nor an order confirmation. The
+// tracker widget in these emails lists "Delivered" as one of its step labels,
+// which is not a delivery statement.
+func TestLLMClient_ShippedFixtureIsNotADelivery(t *testing.T) {
+	payload := loadCloudMailInFixture(t, "shipped.json")
+
+	for _, claimed := range []string{ClassificationDelivered, ClassificationOrderReceived} {
+		client := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(chatResponse(`{"classification":"` + claimed + `","provider":"Amazon","order_number":"250-3333333-3333333"}`)))
+		}))
+
+		info, err := client.Classify(context.Background(), payload)
+		require.NoError(t, err)
+
+		assert.Equal(t, ClassificationNotDelivered, info.Classification,
+			"model claimed %q; a shipped package must not be reported as delivered", claimed)
+		assert.False(t, info.IsDelivered())
+		assert.Equal(t, "250-3333333-3333333", info.OrderNumber)
+	}
+}
+
+func TestVerifyClassification(t *testing.T) {
+	tracker := "Ordered Shipped Out for delivery Delivered Arriving tomorrow"
+
+	tests := []struct {
+		name           string
+		classification string
+		subject        string
+		body           string
+		want           string
+	}{
+		{"delivered stays delivered", ClassificationDelivered,
+			"Delivered: 'Your package'", "Your package was delivered! Delivered today", ClassificationDelivered},
+		{"forwarded delivery stays delivered", ClassificationDelivered,
+			"Fwd: Delivered: 'Your package'", "Your package was delivered!", ClassificationDelivered},
+		{"tracker label is not a delivery", ClassificationDelivered,
+			"Shipped: 'Your package'", tracker, ClassificationNotDelivered},
+		{"shipped notice is not a delivery", ClassificationDelivered,
+			"Shipped: 'Your package'", "Your package was shipped! " + tracker, ClassificationNotDelivered},
+		{"arriving tomorrow is not a delivery", ClassificationDelivered,
+			"Arriving tomorrow", "Your package is on its way and will arrive tomorrow", ClassificationNotDelivered},
+		{"out for delivery is not a delivery", ClassificationDelivered,
+			"Out for delivery", "Your package is out for delivery", ClassificationNotDelivered},
+		{"order stays order_received", ClassificationOrderReceived,
+			"Ordered: 'Your package'", "Thanks for your order!", ClassificationOrderReceived},
+		{"order without confirmation wording is not order_received", ClassificationOrderReceived,
+			"Shipped: 'Your package'", "Your package was shipped! " + tracker, ClassificationNotDelivered},
+		{"not_delivered is never upgraded", ClassificationNotDelivered,
+			"Delivered: 'Your package'", "Your package was delivered!", ClassificationNotDelivered},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, verifyClassification(tt.classification, tt.subject, tt.body))
+		})
+	}
+}
