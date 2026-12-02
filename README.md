@@ -55,7 +55,7 @@ or `/classify`.
 | Env var       | Default                                                        | Description                              |
 | ------------- | -------------------------------------------------------------- | ---------------------------------------- |
 | `LLM_API_URL` | `http://llm-classifier-text:8080/v1/chat/completions`           | Chat completions endpoint                |
-| `LLM_MODEL`   | `/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf`                    | Model name sent in the request           |
+| `LLM_MODEL`   | `/models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf`                     | Model name sent in the request           |
 | `LLM_API_KEY` | *(empty)*                                                       | Bearer token, if the server requires one |
 | `PORT`        | `8080`                                                          | HTTP listen port                         |
 

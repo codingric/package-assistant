@@ -148,8 +148,8 @@ This is what keeps a package that is only **shipped and in transit** out of the
 delivery notification. Such emails say "Your package was shipped!" and "Arriving
 tomorrow", and their progress tracker lists "Ordered / Shipped / Out for
 delivery / Delivered" — that last word is a step still to come, not a delivery
-statement. Both the 2B VL and the 4B text model misclassify such mail without
-this guard (the 2B called a shipped parcel `delivered`).
+statement. The 2B VL, the 4B text and the 1.5B text model all call a shipped
+parcel `delivered` without this guard.
 
 Preserve or extend these tests in `llm_test.go`; do not weaken grounding.
 
@@ -193,26 +193,25 @@ The k3s cluster is reachable with the user's `kubectl` context (namespace
 
 | Workload              | Node        | Purpose                                                       |
 | --------------------- | ----------- | ------------------------------------------------------------- |
-| `llm-classifier`      | `node2`     | Old Qwen3-VL-2B (image + text), still the app's configured backend. |
-| `llm-classifier-text` | `node3`     | New text-only Qwen3-4B-Instruct-2507 classifier (no vision).   |
+| `llm-classifier`      | `node2`     | Old Qwen3-VL-2B (image + text), no longer used by the app.     |
+| `llm-classifier-text` | `node3`     | Qwen2.5-1.5B-Instruct classifier; the app's backend.           |
 | `package-assistant`   | `orangepi5` | This service; image `ghcr.io/codingric/package-assistant:main`. |
 
-The new classifier manifest is at `~/src/k3s/manifests/llm-classifier-text.yaml`
-(deployment + ClusterIP service). It pins node3 via `nodeSelector`, downloads
-the GGUF in an init container to
-`/var/lib/rancher/k3s/storage/llm-classifier-text-models`, and exposes
-`http://llm-classifier-text:8080/v1/chat/completions`.
+The classifier manifest is at
+`~/src/k3s/manifests/apps/llm-classifier-text.yaml` (deployment + ClusterIP
+service). It pins node3 via `nodeSelector`, downloads the GGUF in an init
+container to `/var/lib/rancher/k3s/storage/llm-classifier-text-models`, and
+exposes `http://llm-classifier-text:8080/v1/chat/completions`.
 
-The live `package-assistant` deployment still points at the old classifier by
-ClusterIP (`LLM_API_URL=http://10.43.184.62:8080/...`). Prefer the DNS name
-when switching:
+Rancher Fleet syncs `~/src/k3s` (`manifests/apps`) to the cluster, so edit the
+manifest, commit and push; `kubectl set env` alone is reverted. The live env is
+`LLM_API_URL=http://llm-classifier-text:8080/v1/chat/completions` and
+`LLM_MODEL=/models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf`.
 
-```sh
-kubectl -n default set env deploy/package-assistant \
-  LLM_API_URL=http://llm-classifier-text:8080/v1/chat/completions \
-  LLM_MODEL=/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
-kubectl -n default rollout status deploy/package-assistant
-```
+Home Assistant's `rest_command` defaults to a 10s timeout and
+`package_assistant` sets no override, so keep the classifier under ~10s per
+email. Qwen2.5-1.5B takes 5-8s warm; the 4B took 16-20s and timed out. A cold
+first request after a model restart can take ~13s.
 
 Useful checks:
 
