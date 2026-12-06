@@ -194,7 +194,7 @@ The k3s cluster is reachable with the user's `kubectl` context (namespace
 | Workload              | Node        | Purpose                                                       |
 | --------------------- | ----------- | ------------------------------------------------------------- |
 | `llm-classifier`      | `node2`     | Old Qwen3-VL-2B (image + text), no longer used by the app.     |
-| `llm-classifier-text` | `node3`     | Qwen2.5-1.5B-Instruct classifier; the app's backend.           |
+| `llm-classifier-text` | `node3`     | LFM2-1.2B-Instruct classifier; the app's backend.              |
 | `package-assistant`   | `orangepi5` | This service; image `ghcr.io/codingric/package-assistant:main`. |
 
 The classifier manifest is at
@@ -206,11 +206,12 @@ exposes `http://llm-classifier-text:8080/v1/chat/completions`.
 Rancher Fleet syncs `~/src/k3s` (`manifests/apps`) to the cluster, so edit the
 manifest, commit and push; `kubectl set env` alone is reverted. The live env is
 `LLM_API_URL=http://llm-classifier-text:8080/v1/chat/completions` and
-`LLM_MODEL=/models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf`.
+`LLM_MODEL=/models/LFM2-1.2B-Q4_K_M.gguf`.
 
 Home Assistant's `rest_command` defaults to a 10s timeout and
 `package_assistant` sets no override, so keep the classifier under ~10s per
-email. Qwen2.5-1.5B takes 5-8s warm; the 4B took 16-20s and timed out. A cold
+email. LFM2-1.2B takes ~4-5s warm (median 4.6s over 73 real emails); the
+previous Qwen2.5-1.5B took 5-8s, and the 4B took 16-20s and timed out. A cold
 first request after a model restart can take ~13s.
 
 Useful checks:
