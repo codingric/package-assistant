@@ -1,91 +1,103 @@
 # ADR 0002: Investigate JEV decision models as the email classifier
 
-- **Status:** proposed (investigation)
+- **Status:** investigation updated 2026-12-07; LFM2-1.2B stays in production
 - **Date:** 2026-12-07
 - **Pairs with:** ADR 0001 (LFM2-1.2B selected for `llm-classifier-text`)
 
 ## Context
 
-JEV-style models ("Jev", "jevos", "OpenJev") are decision models rather than
-chat models: instead of generating text, they answer typed decisions (yes/no,
-choice among slots) in one pass. On paper that matches the `classification`
-field of package-assistant's output (`delivered`, `order_received`,
-`not_delivered`) better than a generative LLM, and small JEV models are built
-for CPUs.
+JEV-style models ("Jev", "jevos") are decision models, not chat models: you
+send a text plus typed questions and get back probabilities for each answer.
+That matches package-assistant's `classification` field better than text
+generation. The question: is there a JEV model that fits this infrastructure
+and beats LFM2-1.2B (ADR 0001)?
 
-The question: is there a JEV model that (a) fits this infrastructure and
-(b) classifies package emails better than LFM2-1.2B (ADR 0001)?
+## How JEV is actually used (from the official docs)
+
+The API is `POST /v1/systemone` on the `jev` binary, with the OpenVINO model
+folder:
+
+```json
+{"model": "jev-latest", "state": "<email text>",
+ "questions": {
+   "class": {"type": "choice", "instructions": "Which class is this email?",
+             "criteria": {"delivered": "...", "order_received": "...", "not_delivered": "..."}},
+   "delivered": {"type": "noul", "instructions": "Has it already been delivered?"}}}
+```
+
+Question types are `noul` (P(yes)), `choice` (criterion map) and `score`
+(ordered levels); one request can ask several questions about the same text,
+which is read once. There is no chat prompt and no generation - my first probe
+failed because I sent a chat-completions prompt, which the model cannot answer
+that way.
 
 ## Constraints (from the deployment)
 
-- llama.cpp server on a 4-core CPU node, 4 threads, 16k context, GGUF,
-  no GPU. ~8Gi memory limit.
-- Home Assistant `rest_command` 10s timeout; warm latency must stay well under.
-- The service speaks OpenAI-compatible `/v1/chat/completions`; a new runtime
-  must either speak that or be wrapped.
-- Output is not just the class: `provider` and `order_number` are extracted
-  from the email, and `order_number` is grounded against the email text
-  (`verifyOrderNumber`). A decision-only model cannot produce those fields.
+- All cluster nodes are **arm64 Linux**. The JEV release ships only
+  `jev-linux-x64`, `jev-macos-arm64` and `jev-windows-x64`: **no Linux arm64
+  binary**, so production use would need a source build (OpenVINO SDK, CMake,
+  Ninja) or a different runtime.
+- llama.cpp server on a 4-core CPU node, 8Gi limit, no GPU.
+- Home Assistant `rest_command` 10s timeout.
+- The service returns `provider` and `order_number` too. A decision model
+  cannot extract them; the existing regex/domain grounding would have to carry
+  them.
 - Public repo: no mail content or PII in evaluation artifacts.
 
-## Findings so far (desk research + smoke test, 2026-12-07)
+## Findings
 
 | Candidate | Size / licence | Fits hardware? | Fits serving stack? |
 |---|---|---|---|
-| `feder-cr/jev` (jevos-v4) | Q4_K_M 619MB, Q8 943MB; MIT | Yes (runs in ~1GB, CPU) | **No, not as-is.** Loads in stock llama.cpp but generates garbage |
-| `chaoliangUNSW/Jev-Style-2B-Decision-v4` | Q4_K_M 1.27GB; Apache-2.0 | Yes | No: needs bundled `jev-score-v2` scorer and block attention, not stock llama.cpp |
-| `autotrust/JEV-27B` | Q4_K_M 16.5GB; gated | No: GPU/vLLM-class hardware, exceeds the 8Gi limit | No |
-| OpenJev (27B) | CC BY-NC 4.0 | No | No, and the licence rules out production use |
+| `feder-cr/jev` (jevos-v5) | OpenVINO INT8 ~0.6GB, GGUF 619MB; MIT | Yes, CPU-only (~1GB RAM) | **Only via the `jev` binary.** GGUF in stock llama.cpp is a text shell |
+| `chaoliangUNSW/Jev-Style-2B-Decision-v4` | Q4_K_M 1.27GB; Apache-2.0 | Yes | No: needs bundled `jev-score-v2` scorer, not stock llama.cpp |
+| `autotrust/JEV-27B` | Q4_K_M 16.5GB; gated | No: GPU-class, exceeds 8Gi | No |
+| OpenJev (27B) | CC BY-NC 4.0 | No | No, and the licence rules out production |
 
-Smoke test of `jevos-v4-q4_k_m.gguf` in llama.cpp (same server settings as the
-bench in ADR 0001): the server loads the model, but every request - a yes/no
-question, the production classify prompt, even "say hello" - returns empty
-`content` and repeated `<function1<function...` tokens until `max_tokens`.
-Reported capabilities are `['completion']` only. Conclusion: the GGUF is a
-text-model shell; the decision behaviour lives in the JEV runtime (OpenVINO
-`model/` folder for `jev`, `jev-score-v2` for the 2B), not in the GGUF. This
-matches published warnings about "hollow" JEV GGUFs.
+GGUF smoke test (`jevos-v4-q4_k_m.gguf` in the bench llama.cpp): the server
+loads it, but every request - yes/no, the production prompt, even "say hello" -
+returns empty content and repeated `<function1<function...` tokens until
+`max_tokens`. The decision head lives in the JEV runtime, not the GGUF.
+
+Evaluation of `jevos-v5` with the documented API, 73 real emails, same body
+cleaning and the same classification guard as the LLM runs (on a Mac arm64,
+10 threads - the only place the official binary runs; the cluster is arm64
+Linux and has no binary):
+
+| Configuration | Accuracy | delivered | order_received | not_delivered | False delivered | Median |
+|---|---|---|---|---|---|---|
+| jev `choice` + guard | 66/73 (90.4%) | 15/18 | 10/14 | 41/41 | 0 | 1.05s |
+| jev `choice` + `order_received` noul rescue (≥0.5) | **68/73 (93.2%)** | 15/18 | 12/14 | 41/41 | 0 | 1.10s |
+| LFM2-1.2B (ADR 0001, prod) | 68/73 (93.2%) | 15/18 | 14/14 | 39/41 | 0 | 4.65s |
+
+The plain `choice` is weaker than LFM2, mainly on order confirmations
+(10/14). Rescuing `not_delivered` with a high `order_received` noul ties LFM2
+exactly with zero false deliveries - but that rescue is an *upgrade* rule,
+the opposite of the production guard's downgrade-only policy, so it would be
+a deliberate design change. Latency is ~4x better (1.1s vs 4.6s median, p95
+1.5s vs 7.1s). Context is 8192 tokens; the longest fixtures took 11.5s on the
+Mac, over the HA timeout, so long emails remain a concern.
 
 ## Decision
 
-Do **not** switch the classifier to a JEV model now. Keep LFM2-1.2B
-(ADR 0001) and treat JEV as an open investigation with the acceptance
-criteria below. Only the `feder-cr/jev` runtime is worth a time-boxed spike;
-the rest are ruled out by hardware or licence.
+Do **not** switch the classifier to a JEV model now. Keep LFM2-1.2B (ADR
+0001). JEV is promising on speed and clean on false deliveries, but:
 
-## Acceptance criteria for a JEV spike
+1. it needs an arm64 Linux build before it can even be deployed,
+2. it does not beat LFM2 on accuracy without an upgrade rule that changes the
+   guard's safety model,
+3. it cannot produce `provider`/`order_number`.
 
-A JEV candidate replaces LFM2 only if all of these hold, measured with the
-same harness (73 real emails, 9 senders, fixtures ×3 rounds with nonces):
-
-1. `delivered` recall ≥ 15/18 and **zero** false `delivered` on non-delivery
-   emails (the guard may stay, but must not be relied on to rescue the model).
-2. Overall accuracy ≥ 68/73, marketably above the LFM2 tie, not just equal.
-3. Median latency ≤ 4.6s and p95 ≤ 8s on 4 threads.
-4. `provider` and `order_number` can still be produced to the current
-   standard, with the model's help or by the existing regex/domain grounding.
-5. Serves the OpenAI chat-completions shape, or a thin adapter keeps
-   `package-assistant` unchanged.
-6. Runs in the existing node3 deployment (CPU only, <8Gi), no new GPU node.
-
-## Spike plan (if pursued)
-
-1. Build a container from the `jev` runtime (MIT, OpenVINO, CPU) and verify it
-   answers multi-class decisions and can be driven per email.
-2. Adapt `scripts/classify_mail.py` to the jev interface; keep the guard and
-   the order-number grounding as the comparison baseline.
-3. Run the 73-email harness and the fixtures against jevos-v4, alongside the
-   LFM2 numbers from ADR 0001 on the same host.
-4. Record the result here and either accept a switch or close the
-   investigation.
+Revisit if the arm64 build exists and a 73-email run beats 68/73 with
+downgrade-only guard semantics, delivered recall ≥ 15/18, zero false
+delivered, and p95 under 8s on the cluster.
 
 ## Consequences
 
-- No production change now; the classifier stays LFM2-1.2B.
-- The interesting upside remains open: a decision model is structurally a
-  better fit for a 3-class label than generation, and a 0.6GB CPU model would
-  be faster and lighter if the runtime proved usable.
-- The main risk is architectural: JEV returns decisions, not text, so the
-  extraction fields (`provider`, `order_number`) would still need a text model
-  or the existing heuristic grounding. A hybrid (JEV for the class, regex for
-  the rest) is the realistic shape.
+- No production change; classifier stays LFM2-1.2B.
+- If pursued: build `jev` for Linux arm64, containerise, add a `/v1/systemone`
+  adapter to `package-assistant` (or a sidecar), and rerun the harness in
+  cluster.
+- The upside is real: a 0.6GB decision model at ~1s would remove all timeout
+  pressure; the cost is a new runtime and a hybrid pipeline.
+- Evaluation artifacts store labels, probabilities and timings only; no mail
+  content, no PII.
