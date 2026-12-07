@@ -31,7 +31,7 @@ Choose exactly one label:
 Tracker rule: an order-progress tracker that lists the steps "Ordered / Shipped / Out for delivery / Delivered" shows the steps still to come; those labels are not statements of fact. Classify by what the email itself says: "Your package was shipped!" means shipped, "Thanks for your order!" means the order was placed.
 
 Extraction rules:
-- provider: the merchant or carrier behind the email, normalised to a short name such as "Amazon", "AliExpress", "eBay", "Australia Post", "DHL" or "FedEx". Prefer the sender display name or domain. Use "" when unknown.
+- provider: the merchant or carrier behind the email, normalised to a short company name such as "Amazon", "AliExpress", "eBay", "Australia Post", "DHL" or "FedEx". Prefer the sender display name; never include an email address or a person's name. Use "" when unknown.
 - order_number: the merchant's order identifier exactly as written (for example "250-2222222-2222222"), or "" when the email has none. Never put a shipment tracking number here.
 - Copy values verbatim from the email; never invent or paraphrase them.
 - Respond with a single JSON object only.
@@ -60,6 +60,7 @@ ANCHOR_TAG = re.compile(r"(?is)</?a\b[^>]*>")
 URL = re.compile(r"(?i)(https?://|www\.)\S+")
 TAG = re.compile(r"(?is)<[^>]+>")
 WS = re.compile(r"\s+")
+EMAIL = re.compile(r"(?i)(?:mailto:)?[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}")
 MAX_CHARS = 12000
 
 # Amazon order ids look like 250-2222222-2222222.
@@ -162,6 +163,13 @@ def verify_order_number(result: dict, text: str) -> str:
     return ""
 
 
+def normalize_provider(value: str) -> str:
+    """Strip any email address so the provider is just the company name."""
+    value = EMAIL.sub(" ", value)
+    value = value.strip(" \t<>()[]\"',;:-")
+    return WS.sub(" ", value).strip()
+
+
 def clean_body(payload: dict) -> str:
     text = payload.get("plain") or payload.get("html") or ""
     if payload.get("plain"):
@@ -213,6 +221,7 @@ def classify(payload: dict) -> dict:
     if start >= 0 and end >= 0:
         content = content[start : end + 1]
     parsed = json.loads(content)
+    parsed["provider"] = normalize_provider(parsed.get("provider", ""))
     parsed["order_number"] = verify_order_number(parsed, user)
     parsed["classification"] = verify_classification(
         parsed["classification"], headers.get("subject", ""), body

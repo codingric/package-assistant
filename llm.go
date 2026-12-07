@@ -40,7 +40,7 @@ Choose exactly one label:
 Tracker rule: an order-progress tracker that lists the steps "Ordered / Shipped / Out for delivery / Delivered" shows the steps still to come; those labels are not statements of fact. Classify by what the email itself says: "Your package was shipped!" means shipped, "Thanks for your order!" means the order was placed.
 
 Extraction rules:
-- provider: the merchant or carrier behind the email, normalised to a short name such as "Amazon", "AliExpress", "eBay", "Australia Post", "DHL" or "FedEx". Prefer the sender display name or domain. Use "" when unknown.
+- provider: the merchant or carrier behind the email, normalised to a short company name such as "Amazon", "AliExpress", "eBay", "Australia Post", "DHL" or "FedEx". Prefer the sender display name; never include an email address or a person's name. Use "" when unknown.
 - order_number: the merchant's order identifier exactly as written (for example "250-2222222-2222222"), or "" when the email has none. Never put a shipment tracking number here.
 - Copy values verbatim from the email; never invent or paraphrase them.
 - Respond with a single JSON object only.
@@ -360,6 +360,14 @@ func (c *LLMClient) modelsURL() string {
 	return u.String()
 }
 
+// normalizeProvider strips any email address the model copied from the
+// sender, leaving just the company name.
+func normalizeProvider(provider string) string {
+	provider = emailRegex.ReplaceAllString(provider, " ")
+	provider = strings.Trim(provider, " \t<>()[]\"',;:-")
+	return strings.TrimSpace(whitespaceRegex.ReplaceAllString(provider, " "))
+}
+
 // parseMailInfo unmarshals the model output, tolerating markdown code fences
 // or surrounding prose.
 func parseMailInfo(content string) (*MailInfo, error) {
@@ -377,7 +385,7 @@ func parseMailInfo(content string) (*MailInfo, error) {
 	}
 
 	info.Classification = strings.TrimSpace(info.Classification)
-	info.Provider = strings.TrimSpace(info.Provider)
+	info.Provider = normalizeProvider(info.Provider)
 	info.OrderNumber = strings.TrimSpace(info.OrderNumber)
 	switch info.Classification {
 	case ClassificationDelivered, ClassificationNotDelivered, ClassificationOrderReceived:
@@ -388,6 +396,7 @@ func parseMailInfo(content string) (*MailInfo, error) {
 }
 
 var (
+	emailRegex      = regexp.MustCompile(`(?i)(?:mailto:)?[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
 	whitespaceRegex = regexp.MustCompile(`\s+`)
 	imgTagRegex     = regexp.MustCompile(`(?i)<img\b[^>]*>`)
 	anchorTagRegex  = regexp.MustCompile(`(?i)</?a\b[^>]*>`)

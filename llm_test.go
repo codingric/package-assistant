@@ -603,3 +603,20 @@ func TestVerifyClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeProvider(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"Amazon", "Amazon"},
+		{"Amazon <no-reply@amazon.com>", "Amazon"},
+		{`"eBay" <ebay@ebay.com>`, "eBay"},
+		{"Australia Post (no-reply@auspost.com.au)", "Australia Post"},
+		{"mailto:no-reply@dhl.com", ""},
+		{"no-reply@amazon.com", ""},
+		{"  DHL  ", "DHL"},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, normalizeProvider(tt.in), "input %q", tt.in)
+	}
+}
